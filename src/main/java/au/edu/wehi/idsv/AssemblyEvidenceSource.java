@@ -12,6 +12,8 @@ import au.edu.wehi.idsv.util.FileHelper;
 import au.edu.wehi.idsv.visualisation.AssemblyTelemetry;
 import com.google.common.base.Stopwatch;
 import com.google.common.collect.Iterators;
+import com.google.common.collect.Range;
+import com.google.common.collect.RangeSet;
 import com.google.common.util.concurrent.MoreExecutors;
 import gridss.SoftClipsToSplitReads;
 import gridss.cmdline.CommandLineProgramHelper;
@@ -27,6 +29,7 @@ import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -42,6 +45,30 @@ import java.util.stream.IntStream;
  */
 public class AssemblyEvidenceSource extends SAMEvidenceSource {
 	private static final Log log = Log.getInstance(AssemblyEvidenceSource.class);
+	/**
+	 * Assemble the two directions of a chunk concurrently. Set to false to restore the sequential
+	 * behaviour.
+	 */
+	private static final boolean PARALLEL_DIRECTIONS =
+			Boolean.parseBoolean(System.getProperty("gridss.assembly.parallelDirections", "true"));
+	/**
+	 * Order chunks are submitted in: "cost" = most expensive first, anything else = by index.
+	 */
+	private static final String CHUNK_ORDER =
+			System.getProperty("gridss.assembly.chunkOrder", "cost");
+
+	private static final class CountingIdGenerator implements AssemblyIdGenerator {
+		private final SequentialIdGenerator inner;
+		private final AtomicInteger consumed = new AtomicInteger();
+		CountingIdGenerator(String prefix) { this.inner = new SequentialIdGenerator(prefix); }
+		int consumed() { return consumed.get(); }
+		@Override public String generate(BreakendSummary breakend, byte[] baseCalls,
+				int startAnchoredBaseCount, int endAnchoredBaseCount) {
+			consumed.incrementAndGet();
+			return inner.generate(breakend, baseCalls,
+					startAnchoredBaseCount, endAnchoredBaseCount);
+		}
+	}
 	public static final String INPUT_CATEGORY_SAM_HEADER_PREFIX = "gridss_input_category=";
 	private final List<SAMEvidenceSource> source;
 	private int cachedMaxSourceFragSize = -1;
@@ -88,23 +115,71 @@ public class AssemblyEvidenceSource extends SAMEvidenceSource {
 		if (getContext().getConfig().getVisualisation().assemblyTelemetry) {
 			telemetry = new AssemblyTelemetry(getContext().getFileSystemContext().getAssemblyTelemetry(getFile(), jobNodeIndex), getContext().getDictionary());
 		}
-		List<QueryInterval[]> chunks = getContext().getReference().getIntervals(getContext().getConfig().chunkSize, getContext().getConfig().chunkSequenceChangePenalty);
+		int chunkSize = Integer.getInteger("gridss.chunkSize", getContext().getConfig().chunkSize);
+		List<QueryInterval[]> chunks = getContext().getReference().getIntervals(
+				chunkSize, getContext().getConfig().chunkSequenceChangePenalty);
 		List<File> assembledChunk = new ArrayList<>();
 		List<Future<Void>> tasks = new ArrayList<>();
+		// Submit the most expensive chunks first so a heavy chunk does not become the tail of the
+		// job. Only the submission order changes: names are re-seeded per chunk and output is one
+		// file per chunk, but assembledChunk must stay in index order as it drives the merge.
+		// Cost is the number of bases the chunk shares with the blacklist, a proxy for the
+		// repeat-dense regions that dominate assembly time.
+		java.util.function.ToDoubleFunction<QueryInterval[]> costFn = null;
+		if ("cost".equals(CHUNK_ORDER)) {
+			final RangeSet<Long> blacklisted = getContext().getBlacklistedRegions().asRangeSet();
+			final LinearGenomicCoordinate linear = getContext().getLinear();
+			costFn = qis -> {
+				double bases = 0;
+				for (QueryInterval qi : qis) {
+					Range<Long> span = Range.closedOpen(
+							linear.getLinearCoordinate(qi.referenceIndex, qi.start),
+							linear.getLinearCoordinate(qi.referenceIndex, qi.end) + 1);
+					for (Range<Long> r : blacklisted.subRangeSet(span).asRanges()) {
+						bases += r.upperEndpoint() - r.lowerEndpoint();
+					}
+				}
+				return bases;
+			};
+		}
+		List<Integer> pending = new ArrayList<>();
 		for (int i = 0; i < chunks.size(); i++) {
 			if (i % jobNodes == jobNodeIndex) {
-				QueryInterval[] chunk = chunks.get(i);
 				File f = getContext().getFileSystemContext().getAssemblyChunkBam(getFile(), i);
-				int chunkNumber = i;
-				assembledChunk.add(f);
+				assembledChunk.add(f);   // keep index order - it drives the merge order
 				if (!f.exists()) {
-					tasks.add(threadpool.submit(() -> {
-						assembleChunk(f, chunkNumber, chunk, excludedRegions, safetyRegions, downsampledRegions);
-						return null;
-					}));
+					pending.add(i);
 				}
 			}
 		}
+		if (costFn != null) {
+			final java.util.function.ToDoubleFunction<QueryInterval[]> fn = costFn;
+			// Cache the cost: computing it inside the comparator would rescan O(n log n) times.
+			final Map<Integer, Double> costOf = new HashMap<>();
+			for (int i : pending) {
+				costOf.put(i, fn.applyAsDouble(chunks.get(i)));
+			}
+			// Break ties by ascending index so the order is deterministic.
+			pending.sort((a, b) -> {
+				int c = Double.compare(costOf.get(b), costOf.get(a));
+				return (c != 0) ? c : Integer.compare(a, b);
+			});
+		}
+		for (int idx : pending) {
+			final int chunkNumber = idx;
+			final QueryInterval[] chunk = chunks.get(idx);
+			final File f = getContext().getFileSystemContext().getAssemblyChunkBam(getFile(), idx);
+			tasks.add(threadpool.submit(() -> {
+				assembleChunk(f, chunkNumber, chunk, excludedRegions, safetyRegions, downsampledRegions);
+				return null;
+			}));
+		}
+		log.info(String.format("ASMCONFIG jobIndex=%d jobNodes=%d chunks=%d myChunks=%d"
+						+ " workerThreads=%d heapMaxMb=%d maxRecordsInRam=%d chunkSize=%d",
+				jobNodeIndex, jobNodes, chunks.size(), tasks.size(),
+				getContext().getWorkerThreadCount(), Runtime.getRuntime().maxMemory() >> 20,
+				getContext().getFileSystemContext().getMaxBufferedRecordsPerFile(),
+				chunkSize));
 		runTasks(tasks);
 		if (telemetry != null) {
 			telemetry.close();
@@ -187,16 +262,27 @@ public class AssemblyEvidenceSource extends SAMEvidenceSource {
 		Stopwatch timer = Stopwatch.createStarted();
 		File filteredout = FileSystemContext.getWorkingFileFor(output, "filtered.");
 		File tmpout = FileSystemContext.getWorkingFileFor(output, "gridss.tmp.");
-		try (SAMFileWriter writer = new SAMFileWriterFactory().makeSAMOrBAMWriter(getHeader(), false, tmpout)) {
-			if (getContext().getAssemblyParameters().writeFiltered) {
-				try (SAMFileWriter filteredWriter = new SAMFileWriterFactory().makeSAMOrBAMWriter(getHeader(), false, filteredout)) {
-					for (BreakendDirection direction : BreakendDirection.values()) {
-						assembleChunk(writer, filteredWriter, chunkNumber, qi, direction, assemblyNameGenerator, excludedRegions, safetyRegions, downsampledRegions);
-					}
-				}
+		// The two directions of a chunk are independent, so they can be assembled concurrently.
+		// writeFiltered is debug-only and unsupported on the parallel path; it stays sequential.
+		boolean parallelDirections = PARALLEL_DIRECTIONS
+				&& !getContext().getAssemblyParameters().writeFiltered;
+		try {
+			if (parallelDirections) {
+				assembleChunkDirectionsInParallel(tmpout, chunkNumber, qi,
+						excludedRegions, safetyRegions, downsampledRegions);
 			} else {
-				for (BreakendDirection direction : BreakendDirection.values()) {
-					assembleChunk(writer, null, chunkNumber, qi, direction, assemblyNameGenerator, excludedRegions, safetyRegions, downsampledRegions);
+				try (SAMFileWriter writer = new SAMFileWriterFactory().makeSAMOrBAMWriter(getHeader(), false, tmpout)) {
+					if (getContext().getAssemblyParameters().writeFiltered) {
+						try (SAMFileWriter filteredWriter = new SAMFileWriterFactory().makeSAMOrBAMWriter(getHeader(), false, filteredout)) {
+							for (BreakendDirection direction : BreakendDirection.values()) {
+								assembleChunk(writer, filteredWriter, chunkNumber, qi, direction, assemblyNameGenerator, excludedRegions, safetyRegions, downsampledRegions);
+							}
+						}
+					} else {
+						for (BreakendDirection direction : BreakendDirection.values()) {
+							assembleChunk(writer, null, chunkNumber, qi, direction, assemblyNameGenerator, excludedRegions, safetyRegions, downsampledRegions);
+						}
+					}
 				}
 			}
 		} catch (Exception e) {
@@ -228,6 +314,108 @@ public class AssemblyEvidenceSource extends SAMEvidenceSource {
 				// expand bounds to keep any contig that could overlap our intervals
 				(int)(2 * getMaxConcordantFragmentSize() * getContext().getConfig().getAssembly().maxExpectedBreakendLengthMultiple) + 1);
 		return expanded;
+	}
+	/**
+	 * Assembles both directions concurrently, then renumbers into the sequential order (FWD first)
+	 * and merges them, so the assembly names are the same as a sequential run.
+	 *
+	 * The caller already runs on a fixed pool, and submitting child tasks to that same pool would
+	 * deadlock once it is full, so one direction runs on the calling thread.
+	 */
+	private void assembleChunkDirectionsInParallel(
+			File tmpout, int chunkNumber, QueryInterval[] qi,
+			IntervalBed excludedRegions, IntervalBed safetyRegions,
+			IntervalBed downsampledRegions) throws IOException {
+		BreakendDirection[] dirs = BreakendDirection.values();
+		String prefix = String.format(
+				getContext().getConfig().getAssembly().contigNamePrefix, chunkNumber);
+		File[] partFile = new File[dirs.length];
+		CountingIdGenerator[] gen = new CountingIdGenerator[dirs.length];
+		for (int i = 0; i < dirs.length; i++) {
+			partFile[i] = FileSystemContext.getWorkingFileFor(tmpout, "dir" + i + ".");
+			gen[i] = new CountingIdGenerator(prefix);
+		}
+		// The only mutable state the directions would otherwise share. They are diagnostic BED
+		// output, so giving each direction its own and taking the union afterwards is equivalent.
+		IntervalBed[] excl = new IntervalBed[dirs.length];
+		IntervalBed[] safe = new IntervalBed[dirs.length];
+		IntervalBed[] down = new IntervalBed[dirs.length];
+		for (int i = 0; i < dirs.length; i++) {
+			excl[i] = new IntervalBed(getContext().getLinear());
+			safe[i] = new IntervalBed(getContext().getLinear());
+			down[i] = new IntervalBed(getContext().getLinear());
+		}
+		Runnable[] task = new Runnable[dirs.length];
+		final Exception[] failure = new Exception[dirs.length];
+		for (int i = 0; i < dirs.length; i++) {
+			final int idx = i;
+			task[i] = () -> {
+				try (SAMFileWriter w = new SAMFileWriterFactory()
+						.makeSAMOrBAMWriter(getHeader(), false, partFile[idx])) {
+					assembleChunk(w, null, chunkNumber, qi, dirs[idx], gen[idx],
+							excl[idx], safe[idx], down[idx]);
+				} catch (Exception e) {
+					failure[idx] = e;
+				}
+			};
+		}
+		List<Thread> helpers = new ArrayList<>();
+		for (int i = 1; i < dirs.length; i++) {
+			Thread t = new Thread(task[i], String.format("asm-chunk%d-dir%d", chunkNumber, i));
+			t.start();
+			helpers.add(t);
+		}
+		task[0].run();                       // direction 0 runs on the calling thread
+		try {
+			for (Thread t : helpers) t.join();
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new RuntimeException(e);
+		}
+		for (Exception e : failure) {
+			if (e instanceof IOException) throw (IOException) e;
+			if (e != null) throw new RuntimeException(e);
+		}
+		// Fold the per-direction BEDs back into the caller's shared ones.
+		for (int i = 0; i < dirs.length; i++) {
+			excludedRegions.addAll(excl[i]);
+			safetyRegions.addAll(safe[i]);
+			downsampledRegions.addAll(down[i]);
+		}
+
+		// The offset is the count of ids issued, not of records written: filtered assemblies and
+		// assemblies outside the chunk consume an id without producing a record.
+		int offset = 0;
+		try (SAMFileWriter writer = new SAMFileWriterFactory()
+				.makeSAMOrBAMWriter(getHeader(), false, tmpout)) {
+			for (int i = 0; i < dirs.length; i++) {
+				try (SamReader r = SamReaderFactory.makeDefault()
+						.validationStringency(ValidationStringency.SILENT).open(partFile[i]);
+					 SAMRecordIterator it = r.iterator()) {
+					while (it.hasNext()) {
+						SAMRecord rec = it.next();
+						if (offset > 0) {
+							rec.setReadName(renumber(rec.getReadName(), prefix, offset));
+						}
+						writer.addAlignment(rec);
+					}
+				}
+				offset += gen[i].consumed();
+			}
+		}
+		for (File f : partFile) {
+			if (gridss.Defaults.DELETE_TEMPORARY_FILES) f.delete();
+		}
+	}
+	/** {@code asm{chunk}-K} -> {@code asm{chunk}-(K+offset)}. Anything else is unchanged. */
+	private static String renumber(String readName, String prefix, int offset) {
+		if (readName == null || !readName.startsWith(prefix)) return readName;
+		String tail = readName.substring(prefix.length());
+		try {
+			return prefix + (Integer.parseInt(tail) + offset);
+		} catch (NumberFormatException e) {
+			return readName;
+		}
 	}
 	private void assembleChunk(SAMFileWriter writer, SAMFileWriter filteredWriter, int chunkNumber, QueryInterval[] intervals, BreakendDirection direction, AssemblyIdGenerator assemblyNameGenerator,
 							   IntervalBed excludedRegions, IntervalBed safetyRegions, IntervalBed downsampledRegions) {

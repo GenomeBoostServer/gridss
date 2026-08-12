@@ -46,6 +46,15 @@ public class IntervalBed {
 		this.linear = linear;
 		this.intervals = intervals;
 	}
+	/**
+	 * Absorbs another IntervalBed's intervals into this one (union).
+	 */
+	public synchronized void addAll(IntervalBed other) {
+		if (other == null || other == this) return;
+		synchronized (other) {
+			this.intervals.addAll(other.intervals);
+		}
+	}
 	public static IntervalBed merge(LinearGenomicCoordinate linear, Iterable<IntervalBed> list) {
 		RangeSet<Long> blacklisted = TreeRangeSet.create();
 		for (IntervalBed bed : list) {
